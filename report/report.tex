@@ -1,0 +1,469 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{fontspec}
+\setmainfont{texgyretermes-regular.otf}[
+  BoldFont = texgyretermes-bold.otf,
+  ItalicFont = texgyretermes-italic.otf,
+  BoldItalicFont = texgyretermes-bolditalic.otf
+]
+
+\graphicspath{{figs/}}
+
+\begin{document}
+
+\title{Parameter-Efficient Fine-Tuning of Vision--Language Models for\\Remote Sensing Image Captioning on VRSBench}
+
+\author{\IEEEauthorblockN{Vishesh Sunhare}
+\IEEEauthorblockA{\textit{Multimodal Task 1: VRSBench Captioning}\\
+visheshsunhare@gmail.com}}
+
+\maketitle
+
+\begin{abstract}
+This report describes a systematic comparison of five vision--language model (VLM)
+families for remote sensing image captioning on the VRSBench benchmark: BLIP,
+SmolVLM2, Moondream2, PaliGemma~2, and Qwen-VL. The task is scored with
+BERT-BLEU4, a semantic n-gram matching metric with an explicit length penalty, which
+makes caption length control a first-class optimization problem: the dataset's median
+caption is 53 words, while zero-shot instruction-tuned VLMs generate captions averaging
+over 130 words and lose roughly half of their achievable score to the length term alone.
+We evaluate a recipe built from three components: metric-aware prompts that state the
+target caption length, a length-penalty auxiliary loss that penalizes squared deviation
+of the answer token count from the dataset median, and parameter-efficient fine-tuning
+(LoRA/QLoRA) under hard wall-clock budgets with best-checkpoint selection. The best
+configuration, Qwen3-VL-8B fine-tuned with QLoRA on the full training set, improves
+BERT-BLEU4 from 0.3236 (zero-shot) to 0.6851 (fine-tuned, greedy decoding), a
+$+111.7\%$ relative gain, with average caption length landing at 52.2 words against a
+54.0-word reference median. Smaller models remain competitive: a 2B-parameter
+Moondream2 with a text-only LoRA adapter reaches 0.5865, aided by periodic-eval
+checkpoint selection that outperformed the final training state.
+\end{abstract}
+
+\begin{IEEEkeywords}
+remote sensing, image captioning, vision--language models, parameter-efficient
+fine-tuning, LoRA, BERT-BLEU4
+\end{IEEEkeywords}
+
+\section{Introduction}
+Remote sensing image captioning asks a model to describe an overhead image in a
+single, detailed, natural-language paragraph: the scene type, the objects present, and
+their spatial arrangement. VRSBench~\cite{vrsbench} provides a captioning split of
+$\sim$20{,}262 training caption pairs and an official validation set of 9{,}350 images,
+with reference captions whose median length is 53 words. The task studied here is the
+captioning task (Task~1) of an Inter-IIT multimodal hackathon, evaluated with the
+benchmark's headline metric, BERT-BLEU4.
+
+BERT-BLEU4 is a semantic extension of BLEU~\cite{bleu}: n-gram overlap is measured by
+cosine similarity of contextual BERT~\cite{bert} embeddings rather than exact string
+matching, and the score is multiplied by a length penalty
+$\mathrm{LP} = \exp(-0.5\,|L_c - L_r|/L_r)$. This penalty dominates the behavior of
+instruction-tuned VLMs out of the box: the Qwen3-VL-8B zero-shot baseline in
+Section~\ref{sec:results} produces 136.7-word captions against a 54.0-word reference
+median, incurring $\mathrm{LP}=0.449$ before content is even scored. Fine-tuning
+therefore has two jobs: teach remote sensing vocabulary and spatial description, and
+move generated caption length onto the dataset's length distribution.
+
+This report contributes:
+\begin{itemize}
+\item a controlled comparison of five model families, from a 0.25B-class BLIP base
+model to an 8B instruction-tuned VLM, under a uniform evaluation protocol on the
+official VRSBench validation split;
+\item a length-control recipe combining metric-aware prompting with a length-penalty
+auxiliary loss, quantified across model scales;
+\item a budget-constrained training protocol (hard wall-clock caps, periodic
+lightweight evaluation, and best-checkpoint selection) suitable for fixed-length
+Kaggle GPU sessions;
+\item a best result of 0.6851 BERT-BLEU4 with Qwen3-VL-8B and QLoRA, matching the
+strongest reference SFT number (0.6841, Qwen2.5-VL-7B) reported by other teams on the
+same task.
+\end{itemize}
+
+\section{Related Work}
+\subsection{Remote Sensing Vision--Language Benchmarks}
+VRSBench~\cite{vrsbench} targets remote sensing image understanding with captioning,
+referring expression grounding, and visual question answering built from high-resolution
+aerial imagery with human-verified captions. Its captioning split rewards detailed,
+paragraph-length descriptions, which distinguishes it from short-caption benchmarks and
+makes length control a central modeling concern rather than an afterthought.
+
+\subsection{Vision--Language Models}
+BLIP~\cite{blip} bootstraps image--text pre-training with a captioning backbone and
+remains a strong small-model baseline. Recent open VLMs follow a vision-encoder +
+language-decoder design: SmolVLM2~\cite{smolvlm2} (2.2B), Moondream2~\cite{moondream}
+($\sim$2B, Phi-style text decoder), PaliGemma~2~\cite{paligemma2} (3B, Gemma-2
+decoder), and the Qwen-VL series~\cite{qwen25vl} (4B--8B, instruction-tuned). These
+models are commonly adapted to downstream tasks with low-rank adaptation~\cite{lora}
+or its quantized variant QLoRA~\cite{qlora}, which trains LoRA adapters on 4-bit NF4
+quantized base weights and makes 8B-class fine-tuning feasible on a single consumer
+GPU. The Unsloth~\cite{unsloth} implementation is used for the Qwen runs.
+
+\subsection{Caption Evaluation}
+Standard captioning metrics include BLEU~\cite{bleu}, METEOR~\cite{meteor},
+ROUGE~\cite{rouge}, and CIDEr~\cite{cider}, all of which are reported alongside the
+headline metric. BERT-BLEU4 replaces exact n-gram matching with cosine similarity
+between contextual token embeddings, following the semantic-similarity direction of
+Sentence-BERT~\cite{sbert}, and adds the multiplicative length penalty defined above.
+
+\section{Dataset and Evaluation Protocol}
+\label{sec:dataset}
+\subsection{VRSBench Captioning Split}
+Training uses $\sim$20{,}262 image--caption pairs from the VRSBench train split
+(distributed as a Kaggle dataset and on Hugging Face). Evaluation uses the official
+validation caption file, which contains 9{,}350 caption records. Reference captions
+average 54.0 words on the evaluation samples used here, with a training-set median of
+53 words. All notebooks that draw evaluation subsets verify that training and
+evaluation image ids do not overlap.
+
+\subsection{Metrics}
+The headline metric is token-level BERT-BLEU4, computed exactly as specified by the
+task:
+\begin{equation}
+\mathrm{BERT\text{-}BLEU4} = \mathrm{LP} \cdot \exp\!\left(\frac{1}{4}
+\sum_{n=1}^{4} \log P_n\right),
+\label{eq:bb4}
+\end{equation}
+\begin{equation}
+P_n = \frac{1}{|R_n|} \sum_{r \in R_n}\; \max_{c \in C_n}\;
+\cos\!\big(E(c), E(r)\big),
+\label{eq:pn}
+\end{equation}
+\begin{equation}
+\mathrm{LP} = e^{-0.5\,|L_c - L_r|/L_r},
+\label{eq:lp}
+\end{equation}
+where $R_n$ and $C_n$ are the reference and candidate $n$-gram sets, $E(\cdot)$ maps
+an $n$-gram to the mean of its contextual token embeddings from
+\texttt{bert-base-uncased} (token-level variant; the secondary variant embeds each
+$n$-gram string with \texttt{all-MiniLM-L6-v2}~\cite{sbert}), and $L_c$, $L_r$ are
+candidate and reference word counts. BLEU-1--4, METEOR, ROUGE-L, CIDEr, and average
+generated length (Avg.\ words) are reported alongside.
+
+Evaluation-subset sizes differ by notebook according to compute budget: 50 fixed
+official validation images for the SmolVLM2, Moondream2, PaliGemma~2, and
+Qwen3-VL runs; 30 for the Qwen2.5-VL-7B run; and a 900-image official subset for
+the BLIP variants, which additionally report a 1{,}000-image held-out split of the
+training captions for early stopping.
+
+\section{Method}
+\label{sec:method}
+\subsection{Models and Adaptation Strategies}
+Table~\ref{tab:configs} summarizes the five model families and their adaptation
+settings. BLIP is fully fine-tuned with the vision encoder frozen except its last two
+blocks. The decoder-style VLMs are adapted with LoRA on the language side only
+(frozen vision encoders), following each model's official fine-tuning references:
+rank 16/$\alpha$16 for SmolVLM2 and Moondream2, and rank 8/$\alpha$8 for
+PaliGemma~2, matching the official \texttt{smol-vision} fine-tuning script. The Qwen
+models use QLoRA: 4-bit NF4 base weights with LoRA on the vision encoder, attention,
+and MLP modules, and are the only configurations that adapt the visual pathway.
+Moondream2's Phi-style text decoder exposes fused \texttt{Wqkv} and
+\texttt{fc1}/\texttt{fc2} modules, which are the adapter targets for that model.
+All large-model runs use 8-bit AdamW, gradient accumulation to an effective batch of
+16, and a cosine schedule with warmup.
+
+\begin{table*}[t]
+\caption{Models, Adaptation Settings, and Training Budgets}
+\label{tab:configs}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llllll@{}}
+\toprule
+Model (checkpoint) & Adaptation & Trained modules & Train data & Budget & Prompt \\
+\midrule
+BLIP (blip-image-captioning-base) & full fine-tune & text dec.\ + last 2 ViT blocks & 90\% split & 8 ep.\ base; 8/16 ep.\ + Optuna & plain caption \\
+SmolVLM2-2.2B-Instruct & LoRA $r{=}16$, $\alpha{=}16$ & LM attention + MLP; vision frozen & 3.5K pairs / full set & 4--5 h / 9 h & metric-aware + 2 shots \\
+Moondream2 (rev.\ 2024-08-26) & LoRA $r{=}16$, $\alpha{=}16$ & Phi text decoder; vision frozen & full set & 9 h / 8 h & metric-aware (text only) \\
+PaliGemma2-3B-pt-448 & LoRA $r{=}8$, $\alpha{=}8$ & Gemma-2 LM; vision frozen & full set & 9 h & task prefix \\
+Qwen2.5-VL-7B-Instruct (4-bit) & QLoRA $r{=}16$ & vision + language & 2.5K pairs, 2 epochs & 1--1.5 h & metric-aware + inf.\ shots \\
+Qwen3-VL-4B-Instruct (4-bit) & QLoRA $r{=}16$ & vision + language & 5K pairs, 1 epoch & $\sim$1.5 h & metric-aware \\
+Qwen3-VL-8B-Instruct (4-bit) & QLoRA $r{=}16$ & vision, attention, MLP & 20{,}262 pairs & hard 8 h & metric-aware \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Metric-Aware Prompting}
+Where the model interface allows it, the prompt states the target explicitly:
+\emph{``Describe the satellite/aerial image in one concise paragraph of about 53
+words.''} SmolVLM2 anchors the instruction with two real example captions of
+approximately that length (image few-shot); Moondream2, which accepts exactly one
+image per call, embeds the 53-word target in the question text; PaliGemma~2 keeps its
+pre-training task-prefix convention and delegates length control to the auxiliary
+loss. The Qwen notebooks additionally instruct the model to avoid hedging and
+speculation. The reference reports for this task observed the same effect:
+metric-aware few-shot prompting lifted BERT-BLEU4 substantially even without
+fine-tuning.
+
+\subsection{Length-Penalty Auxiliary Loss}
+Prompts alone do not reliably enforce a length distribution under teacher forcing, so
+the SmolVLM2, Moondream2, and PaliGemma~2 runs add an auxiliary loss term:
+\begin{equation}
+\mathcal{L} = \mathcal{L}_{\mathrm{CE}} + \frac{\lambda}{B}
+\sum_{i=1}^{B} \big(t_i - t^*\big)^2,
+\label{eq:loss}
+\end{equation}
+where $t_i$ is the number of labeled (non-masked) answer tokens for sample $i$ in a
+batch of size $B$, and $t^*$ is the token count corresponding to the 53-word median
+caption. Unlike hard truncation, the penalty is a smooth gradient signal that pulls
+both long and short captions toward the median. Its weight $\lambda$ controls how hard
+it competes with cross-entropy: the 9-hour Moondream2 run used $\lambda=0.06$, the
+8-hour rerun softened it to $\lambda=0.02$ after the firmer pull was observed to
+strip detail from captions.
+
+\subsection{Wall-Clock Budgets and Best-Checkpoint Selection}
+Large-model runs are capped by wall-clock time (8--9 h) rather than a fixed epoch
+count, since per-step throughput varies with the Kaggle GPU assigned. The 8-hour
+Moondream2 run additionally performs a 12-sample quick evaluation every 30 minutes
+and saves the LoRA adapter to a \emph{best} directory whenever quick-eval BERT-BLEU4
+improves; the final evaluation then scores both the best and the last checkpoints on
+the full 50-image official eval. The Qwen3-VL-8B notebook adds checkpoint/resume with
+budget accounting and a time-aware cosine schedule that decays the learning rate to
+its floor exactly at the 8-hour cutoff.
+
+\subsection{Decoding}
+Decoding is kept deterministic (greedy) in most runs, with a decoding sweep on the
+Qwen3-VL-8B model comparing greedy, beam-3, and greedy with repetition penalty
+1.05 on the same 50 evaluation samples.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Main Comparison}
+Table~\ref{tab:main} reports the official-protocol results for every configuration,
+and Fig.~\ref{fig:bars} visualizes the headline scores. The BLIP rows are evaluated on
+a 900-image subset of the official validation set (with held-out-split scores in the
+text); all other rows use the fixed 50-image (or 30-image) official subsets defined
+in Section~\ref{sec:dataset}.
+
+\begin{table*}[t]
+\caption{Official-Protocol Results (Best Run per Configuration)}
+\label{tab:main}
+\centering
+\footnotesize
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Configuration & Eval imgs & BERT-BLEU4 & BLEU-4 & METEOR & ROUGE-L & CIDEr & Avg.\ words \\
+\midrule
+Qwen3-VL-8B QLoRA, zero-shot & 50 & 0.3236 & -- & -- & -- & -- & 136.7 \\
+Qwen3-VL-4B QLoRA (5K, 1 ep.) & 50 & 0.4073 & 0.0197 & 0.2416 & 0.1670 & 0.0025 & 101.5 \\
+Qwen2.5-VL-7B QLoRA (2.5K, 2 ep.) & 30 & 0.4364 & 0.0136 & 0.1423 & 0.1289 & 0.0623 & 64.8 \\
+SmolVLM2 LoRA (3.5K) & 50 & 0.4908 & 0.0199 & 0.1929 & 0.1895 & 0.0722 & 63.2 \\
+SmolVLM2 LoRA (full set) & 50 & 0.5107 & 0.0260 & 0.2070 & 0.2046 & 0.0963 & 58.0 \\
+BLIP-base + Optuna (16 ep.) & 900 & 0.5604 & -- & -- & -- & -- & -- \\
+BLIP-base + Optuna (8 ep.) & 900 & 0.5630 & -- & -- & -- & -- & -- \\
+PaliGemma2-3B LoRA (9 h) & 50 & 0.5683 & 0.0767 & 0.2823 & 0.3327 & 0.2072 & 41.5 \\
+Moondream2 LoRA (9 h, $\lambda{=}0.06$) & 50 & 0.5810 & 0.0996 & 0.3275 & 0.3780 & 0.2829 & 42.2 \\
+Moondream2 LoRA (8 h, best ckpt.) & 50 & \textbf{0.5865} & 0.0792 & 0.2864 & 0.3654 & 0.3128 & 41.0 \\
+Qwen3-VL-8B QLoRA, fine-tuned & 50 & \textbf{0.6851} & -- & -- & -- & -- & 52.2 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+On the held-out training split used for early stopping, the BLIP baseline reaches
+0.5654 and the Optuna-tuned variants peak at 0.5750 (8 epochs) and 0.5717 (16
+epochs), confirming that the BLIP family saturates near 0.56--0.58 regardless of
+epoch count and learning-rate search. The single decoder-side fine-tunes of the
+larger VLMs (Moondream2, PaliGemma~2) land in the same band, with Moondream2's
+best-checkpoint run at 0.5865. The 8B Qwen3-VL run with both vision and language
+adapters, full training data, and an 8-hour budget is the clear outlier at 0.6851.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{bertbleu-by-model.pdf}
+\caption{Best BERT-BLEU4 per configuration on the official validation protocol.
+Evaluation-subset sizes differ (30--900 images; Table~\ref{tab:main}); the gray bar
+is the zero-shot baseline.}
+\label{fig:bars}
+\end{figure}
+
+\subsection{Zero-Shot to Fine-Tuned, and Decoding}
+Table~\ref{tab:qwen} isolates the effect of the full QLoRA fine-tune on Qwen3-VL-8B
+and the effect of decoding strategy. Fine-tuning more than doubles the headline
+score ($0.3236 \rightarrow 0.6851$, $+111.7\%$ relative). Two observations stand
+out. First, the per-order semantic precisions $P_1$--$P_4$ barely move (e.g., $P_4$:
+$0.7401 \rightarrow 0.8167$); most of the gain comes from the length penalty
+($\mathrm{LP}$: $0.449 \rightarrow 0.863$) as caption length converges onto the
+reference median (136.7 $\rightarrow$ 52.2 words). Second, fine-tuning also halves
+generation time (27.56 to 10.07 s/caption) because long-winded zero-shot output
+sequences shrink to the target length. Greedy decoding is the best of the three
+strategies; beam-3 and repetition-penalty variants score 0.6708 and 0.6770 on the
+same samples.
+
+\begin{table*}[t]
+\caption{Qwen3-VL-8B: Zero-Shot vs.\ QLoRA Fine-Tuned, and Decoding (50 Fixed Official Samples)}
+\label{tab:qwen}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+Setting & BB4 $\pm$ std & LP & $P_1$ & $P_2$ & $P_3$ & $P_4$ & Words & s/cap. \\
+\midrule
+zero-shot & 0.3236 $\pm$ 0.125 & 0.449 & 0.706 & 0.711 & 0.726 & 0.740 & 136.7 & 27.56 \\
+fine-tuned (greedy) & \textbf{0.6851} $\pm$ 0.075 & 0.863 & 0.773 & 0.787 & 0.803 & 0.817 & 52.2 & 10.07 \\
+fine-tuned (beam 3) & 0.6708 $\pm$ 0.090 & 0.844 & 0.773 & 0.787 & 0.803 & 0.816 & 53.3 & 12.73 \\
+fine-tuned (greedy, rep.\ 1.05) & 0.6770 $\pm$ 0.099 & 0.853 & 0.777 & 0.789 & 0.803 & 0.816 & 58.8 & 11.14 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Length Control Is the Dominant Factor}
+Across every official-protocol run, generated length tracks the headline score. The
+runs that fail to control length fail outright regardless of parameter count or
+training data volume: the 1-epoch Qwen3-VL-4B run averages 101.5 words and scores
+0.4073, and the 2-epoch Qwen2.5-VL-7B run averages 64.8 words and scores 0.4364,
+despite both models being larger than the Moondream2/PaliGemma~2 runs that score
+0.57--0.59 at 41--42 words. The 8B fine-tune that lands closest to the reference
+median (52.2 words) is also the highest scoring configuration. Under-length captions
+pay a price as well, but a milder one at this distance from the median: the
+Moondream2 best checkpoint generates 41.0 words ($\mathrm{LP}\approx 0.88$ at the
+per-sample level) and still reaches 0.5865 on content quality. Softening the
+length-penalty weight from $\lambda=0.06$ to $\lambda=0.02$ in the 8-hour Moondream2
+rerun was a deliberate response to the firmer pull stripping descriptive detail
+(``dark rooftops,'' ``large yards'') from captions to satisfy a word count.
+
+\subsection{Checkpoint Selection Under a Wall-Clock Budget}
+Fig.~\ref{fig:ckpt} shows the 30-minute quick-eval trajectory of the 8-hour
+Moondream2 run. The score peaks at 150 minutes (quick-eval BERT-BLEU4 0.6141) and
+then oscillates between 0.50 and 0.58 for the remaining 5.5 hours without exceeding
+the peak. On the final 50-image official eval, the adapter saved at the periodic-eval
+peak scores 0.5865 (with the best CIDEr of any run, 0.3128), while the final training
+state scores 0.5704. Under a fixed wall-clock budget, returning the
+best-checkpoint-on-metric rather than the last state is worth $+0.016$ BERT-BLEU4
+here, and the periodic quick evals cost 12 samples of generation every 30 minutes.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{moondream-ckpt-selection.pdf}
+\caption{Moondream2 8-hour run: 12-sample quick-eval BERT-BLEU4 every 30 minutes.
+The adapter selected at the 150-minute peak outscored the final training state
+(0.5865 vs.\ 0.5704) on the 50-image official evaluation.}
+\label{fig:ckpt}
+\end{figure}
+
+\subsection{Qualitative Behavior}
+A representative fine-tuned Qwen3-VL-8B prediction (per-sample score 0.770):
+\emph{``The image from GoogleEarth features a landscape with a windmill located in
+the top-left quadrant. The terrain is rugged with visible tracks and variations in
+color, indicating a rural or undeveloped area.''} against the reference
+\emph{``The image from GoogleEarth features a barren landscape with a wind turbine
+visible in the center. The terrain is arid, primarily brown with various shades from
+light to dark.''} The fine-tuned model inherits the reference style (source
+attribution, object plus quadrant placement) and its length; residual errors are
+semantic (``windmill'' vs.\ ``wind turbine'', quadrant mismatch), which the semantic
+$n$-gram matching partially credits.
+
+\subsection{Reference Points}
+Two internal reference reports for the same task anchor these numbers:
+Qwen2.5-VL-7B with SFT and metric-aware prompting at 0.6841 (token-level
+BERT-BLEU4), and a team reporting 0.7522 for base Qwen3-VL and 0.7993 for their
+fine-tuned model using their own metric implementation. Our best result (0.6851)
+matches the strongest SFT reference within measurement noise of a 50-sample
+evaluation, using the exact metric formula specified for the task.
+
+\section{Discussion and Limitations}
+The evaluation subsets (30--50 images, with BLIP at 900) impose wide confidence
+intervals: the best run reports $\pm 0.075$ std, so differences below $\sim$0.03
+between runs should be treated cautiously. Absolute BERT-BLEU4 values are also
+sensitive to implementation details of the metric (token-level vs.\ phrase-level
+embeddings, geometric mean vs.\ maximum over $n$), which is why all numbers here
+come from one shared in-notebook implementation and are comparable to each other, and
+why relative gains (zero-shot vs.\ fine-tuned, one checkpoint vs.\ another) are the
+more robust findings. The 4B and 7B Qwen runs were compute-limited pilots (1--2
+epochs on small subsets) rather than converged results, so their low scores reflect
+budget, not model ceiling; the 8B run shows what the same recipe reaches at full
+budget. Finally, only the Qwen family adapted the vision encoder, confounding scale
+with adaptation strategy in the cross-family comparison; a clean ablation (LoRA on
+language only vs.\ both) at 8B scale is left for future work, as is evaluation on the
+full 9{,}350-image validation set once compute allows.
+
+\section{Conclusion}
+On VRSBench captioning under a BERT-BLEU4 metric with an explicit length penalty,
+the winning recipe is an instruction-tuned VLM, QLoRA-adapted across vision and
+language modules, trained on the full caption set within a hard wall-clock budget,
+with metric-aware prompts and length shaping. Qwen3-VL-8B fine-tuned this way
+reaches 0.6851 BERT-BLEU4 from a 0.3236 zero-shot baseline. Metric-aware prompting
+plus a soft length-penalty loss lets much smaller models close most of the gap
+(Moondream2, 2B with a text-only adapter, at 0.5865), and periodic-eval checkpoint
+selection converts wall-clock training noise into a reliable gain. The most important
+lesson is quantitative and transferable: when the metric penalizes length
+deviation, length control is not presentation polish but a primary optimization
+target that must be engineered into the prompt, the loss, and the checkpoint
+selection.
+
+\begin{thebibliography}{15}
+
+\bibitem{vrsbench}
+X. Li, J. Ding, and M. Elhoseiny, ``VRSBench: A versatile vision-language benchmark
+dataset for remote sensing image understanding,'' \emph{arXiv preprint
+arXiv:2406.12384}, 2024.
+
+\bibitem{bleu}
+K. Papineni, S. Roukos, T. Ward, and W.-J. Zhu, ``BLEU: A method for automatic
+evaluation of machine translation,'' in \emph{Proc. 40th Annu. Meeting Assoc. Comput.
+Linguist. (ACL)}, 2002, pp. 311--318.
+
+\bibitem{bert}
+J. Devlin, M.-W. Chang, K. Lee, and K. Toutanova, ``BERT: Pre-training of deep
+bidirectional transformers for language understanding,'' in \emph{Proc. NAACL-HLT},
+2019, pp. 4171--4186.
+
+\bibitem{blip}
+J. Li, D. Li, C. Xiong, and S. Hoi, ``BLIP: Bootstrapping language-image pre-training
+for unified vision-language understanding and generation,'' in \emph{Proc. IEEE/CVF
+Int. Conf. Comput. Vis. (ICCV)}, 2022, pp. 12884--12895.
+
+\bibitem{smolvlm2}
+Hugging Face, ``SmolVLM2: A family of compact vision-language models,''
+\url{https://huggingface.co/HuggingFaceTB/SmolVLM2-2.2B-Instruct}, 2025.
+
+\bibitem{moondream}
+m87 Labs, ``Moondream2: A small vision language model,'' 2024.
+\url{https://github.com/m87-labs/moondream}
+
+\bibitem{paligemma2}
+L. Beyer \emph{et al.}, ``PaliGemma 2: A versatile family of lightweight VLMs for
+transfer,'' \emph{arXiv preprint arXiv:2412.03555}, 2024.
+
+\bibitem{qwen25vl}
+Qwen Team, ``Qwen2.5-VL technical report,'' \emph{arXiv preprint arXiv:2502.13923},
+2025.
+
+\bibitem{lora}
+E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, L. Wang, and W. Chen,
+``LoRA: Low-rank adaptation of large language models,'' in \emph{Proc. Int. Conf.
+Learn. Representations (ICLR)}, 2022.
+
+\bibitem{qlora}
+T. Dettmers, A. Pagnoni, A. Holtzman, and L. Zettlemoyer, ``QLoRA: Efficient
+finetuning of quantized LLMs,'' in \emph{Adv. Neural Inf. Process. Syst.
+(NeurIPS)}, 2023.
+
+\bibitem{unsloth}
+D. Han and M. Han, ``Unsloth: Efficient fine-tuning of large language and
+vision-language models,'' 2023. \url{https://github.com/unslothai/unsloth}
+
+\bibitem{meteor}
+S. Banerjee and A. Lavie, ``METEOR: An automatic metric for MT evaluation with
+improved correlation with human judgments,'' in \emph{Proc. ACL Workshop Intrinsic
+and Extrinsic Evaluation Measures Mach. Transl.}, 2005, pp. 65--72.
+
+\bibitem{rouge}
+C.-Y. Lin, ``ROUGE: A package for automatic evaluation of summaries,'' in
+\emph{Text Summarization Branches Out}, 2004, pp. 74--81.
+
+\bibitem{cider}
+R. Vedantam, C. L. Zitnick, and D. Parikh, ``CIDEr: Consensus-based image
+description evaluation,'' in \emph{Proc. IEEE Conf. Comput. Vis. Pattern Recognit.
+(CVPR)}, 2015, pp. 4566--4575.
+
+\bibitem{sbert}
+N. Reimers and I. Gurevych, ``Sentence-BERT: Sentence embeddings using Siamese
+BERT-networks,'' in \emph{Proc. Conf. Empirical Methods Nat. Lang. Process.
+(EMNLP)}, 2019, pp. 3982--3992.
+
+\end{thebibliography}
+
+\end{document}
